@@ -1,30 +1,105 @@
-# Orquestração local com Docker Compose (alternativa ao Kubernetes).
+# Ambiente local completo: aplicacao + observabilidade.
 #
-# O ADMIN_TOKEN nunca fica neste arquivo: crie um .env local (ignorado pelo
-# Git) com a linha ADMIN_TOKEN=troque-isto. Todos os comandos abaixo, inclusive
-# "ps" e "down", precisam dele.
+#   app        http://localhost:8080   (metricas internas na porta 9100)
+#   Grafana    http://localhost:3000   (usuario admin, senha do .env)
+#   Prometheus http://localhost:9090
 #
-# Uso local (constrói a imagem a partir do código):
-#   docker compose up --build -d
+# Antes de subir: copie .env.example para .env e troque os valores. Todos os
+# comandos "docker compose" (inclusive ps e down) precisam do .env.
 #
-# Uso com a imagem publicada no GHCR (deploy e rollback por tag):
-#   REGISTRY_IMAGE=ghcr.io/gaveta-cmd/integracao-continua-devops \
-#   IMAGE_TAG=1.0.0 docker compose pull
-#   REGISTRY_IMAGE=ghcr.io/gaveta-cmd/integracao-continua-devops \
-#   IMAGE_TAG=1.0.0 docker compose up -d
+#   docker compose up --build -d      constroi a imagem a partir do codigo
+#   .\scripts\deploy-local.ps1        usa a imagem publicada pelo CD no GHCR
+#
+# As portas so escutam em 127.0.0.1 (nada fica exposto na rede).
+name: calculadora
+
 services:
   app:
     image: ${REGISTRY_IMAGE:-calculadora}:${IMAGE_TAG:-local}
-    build: .
+    build:
+      context: .
+      args:
+        APP_VERSION: ${APP_VERSION:-local}
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     environment:
       PORT: "8080"
       HISTORICO_PATH: /data/historico.json
-      ADMIN_TOKEN: ${ADMIN_TOKEN:?Defina ADMIN_TOKEN no ambiente ou em um arquivo .env}
+      LOG_FILE: /logs/app.log
+      ADMIN_TOKEN: ${ADMIN_TOKEN:?Defina ADMIN_TOKEN no arquivo .env}
     volumes:
       - historico_dados:/data
-    restart: on-failure
+      - logs_app:/logs
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:v3.16.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=7d
+    ports:
+      - "127.0.0.1:9090:9090"
+    volumes:
+      - ./observabilidade/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_dados:/prometheus
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+
+  loki:
+    image: grafana/loki:3.7.11
+    command: ["-config.file=/etc/loki/config.yml"]
+    volumes:
+      - ./observabilidade/loki.yml:/etc/loki/config.yml:ro
+      - loki_dados:/loki
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+
+  # Coletor de logs: le o arquivo da aplicacao num volume somente leitura
+  # (sem precisar do socket do Docker) e envia para o Loki.
+  alloy:
+    image: grafana/alloy:v1.22.0
+    command:
+      - run
+      - /etc/alloy/config.alloy
+      - --storage.path=/var/lib/alloy/data
+    volumes:
+      - ./observabilidade/config.alloy:/etc/alloy/config.alloy:ro
+      - logs_app:/logs:ro
+      - alloy_dados:/var/lib/alloy/data
+    depends_on: [loki]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:13.3.3
+    ports:
+      - "127.0.0.1:3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:?Defina GRAFANA_PASSWORD no arquivo .env}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_PLUGINS_PREINSTALL_DISABLED: "true" # sobe mesmo sem internet
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/grafana/dashboards/calculadora.json
+    volumes:
+      - ./observabilidade/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./observabilidade/grafana/dashboards:/etc/grafana/dashboards:ro
+      - grafana_dados:/var/lib/grafana
+    depends_on: [prometheus, loki]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
 
 volumes:
   historico_dados:
+  logs_app:
+  prometheus_dados:
+  loki_dados:
+  alloy_dados:
+  grafana_dados:

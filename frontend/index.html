@@ -284,9 +284,7 @@
   const histList = document.getElementById('historyList');
   const emptyMsg = document.getElementById('emptyMsg');
 
-  /* ── Histórico (localStorage + futuro: API) ── */
-  // TODO: substituir por chamada à API do Adrian
-  // fetch('/api/history').then(r => r.json()).then(renderHistory)
+  /* ── Histórico exibido na tela ─────────────── */
   let history = JSON.parse(localStorage.getItem('calc_history') || '[]');
   renderHistory();
 
@@ -294,11 +292,6 @@
     history.unshift({ expr, result, ts: Date.now() });
     if (history.length > 20) history.pop();
     localStorage.setItem('calc_history', JSON.stringify(history));
-
-    // TODO: salvar no backend
-    // fetch('/api/history', { method: 'POST', headers: {'Content-Type':'application/json'},
-    //   body: JSON.stringify({ expression: expr, result }) });
-
     renderHistory();
   }
 
@@ -313,9 +306,14 @@
     history.forEach(item => {
       const div = document.createElement('div');
       div.className = 'history-item';
-      div.innerHTML = `
-        <div class="history-item-expr">${item.expr}</div>
-        <div class="history-item-result">${item.result}</div>`;
+      // textContent: o conteúdo nunca é interpretado como HTML (evita XSS)
+      for (const [classe, texto] of [['history-item-expr', item.expr],
+                                     ['history-item-result', item.result]]) {
+        const linha = document.createElement('div');
+        linha.className = classe;
+        linha.textContent = texto;
+        div.appendChild(linha);
+      }
       div.addEventListener('click', () => loadFromHistory(item.result));
       histList.appendChild(div);
     });
@@ -384,30 +382,44 @@
   }
 
   /* ── Cálculo ──────────────────────────────── */
-  function calculate(silent = false) {
-    if (operator === null || operand === null) return;
-    const b = parseFloat(current);
-    const a = operand;
-    let result;
-    const fullExpr = `${a} ${operator} ${b}`;
+  const OPERACOES_API = { '+': 'soma', '−': 'subtracao',
+                          '×': 'multiplicacao', '÷': 'divisao' };
+  let calculando = false;
 
-    switch(operator) {
-      case '+': result = a + b; break;
-      case '−': result = a - b; break;
-      case '×': result = a * b; break;
-      case '÷':
-        if (b === 0) { updateDisplay('Erro'); exprStr = fullExpr; exprEl.textContent = exprStr; return; }
-        result = a / b;
-        break;
+  function calcularLocal(a, op, b) {
+    if (op === '+') return a + b;
+    if (op === '−') return a - b;
+    if (op === '×') return a * b;
+    return b === 0 ? 'Erro' : a / b;
+  }
+
+  // O servidor faz a conta. Sem servidor (arquivo aberto direto), calcula aqui.
+  async function calcularNoServidor(a, op, b) {
+    try {
+      const resposta = await fetch('/api/calcular', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ operacao: OPERACOES_API[op], a, b })
+      });
+      if (resposta.status === 400) return 'Erro';
+      if (!resposta.ok) throw new Error('HTTP ' + resposta.status);
+      return (await resposta.json()).resultado;
+    } catch (erro) {
+      return calcularLocal(a, op, b);
     }
+  }
 
-    // Arredonda ponto flutuante
-    result = Math.round(result * 1e10) / 1e10;
+  function mostrarResultado(result, fullExpr, silent) {
+    if (result === 'Erro') {
+      exprStr = fullExpr;
+      updateDisplay('Erro');
+      return;
+    }
+    result = Math.round(result * 1e10) / 1e10;  // arredonda ponto flutuante
 
     if (!silent) {
       exprStr = fullExpr + ' =';
       saveHistory(fullExpr, result);
-      exprEl.textContent = exprStr;
     }
 
     current  = String(result);
@@ -415,6 +427,27 @@
     operand  = null;
     justCalc = !silent;
     updateDisplay();
+  }
+
+  async function calculate(silent = false) {
+    if (operator === null || operand === null || calculando) return;
+    const a = operand;
+    const b = parseFloat(current);
+    const op = operator;
+    const fullExpr = `${a} ${op} ${b}`;
+
+    // Conta intermediária (2 + 3 + ...): resolvida na hora, sem esperar a rede
+    if (silent) {
+      mostrarResultado(calcularLocal(a, op, b), fullExpr, true);
+      return;
+    }
+
+    calculando = true;
+    try {
+      mostrarResultado(await calcularNoServidor(a, op, b), fullExpr, false);
+    } finally {
+      calculando = false;
+    }
   }
 
   /* ── Teclado ──────────────────────────────── */

@@ -1,29 +1,38 @@
-# Imagem enxuta (alpine) para a Calculadora DevOps.
-# Contrato com o desenvolvedor: `python -m src.app` sobe o servidor HTTP
-# na porta definida por PORT (padrao 8080). Ver docs/A2-tarefas.md.
+# Calculadora DevOps: imagem enxuta (alpine), sem root e sem pip em producao.
+
+# Estagio 1: instala as dependencias numa pasta separada.
+FROM python:3.11-alpine AS dependencias
+COPY requirements.txt .
+RUN pip install --no-cache-dir --prefix=/deps -r requirements.txt
+
+# Estagio 2: imagem final, so com o necessario para executar.
 FROM python:3.11-alpine
 
+ARG APP_VERSION=dev
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PORT=8080 \
-    HISTORICO_PATH=/data/historico.json
+    METRICS_PORT=9100 \
+    HISTORICO_PATH=/data/historico.json \
+    APP_VERSION=${APP_VERSION}
 
-# Usuario sem privilegios (nao roda como root) e pasta de dados do historico.
-RUN addgroup -S -g 10001 app \
+# Correcoes de seguranca do Alpine; usuario sem privilegios; pastas de dados.
+RUN apk upgrade --no-cache \
+    && addgroup -S -g 10001 app \
     && adduser -S -u 10001 -G app app \
-    && mkdir -p /data \
-    && chown app:app /data
+    && mkdir -p /data /logs \
+    && chown app:app /data /logs \
+    && pip uninstall -y setuptools wheel pip
+
+COPY --from=dependencias /deps /usr/local
 
 WORKDIR /app
-
-# Sem dependencias de runtime (so biblioteca padrao). Se o desenvolvedor
-# adicionar pacotes, criar requirements.txt e copiar/instalar aqui ANTES
-# do COPY do codigo, para reaproveitar o cache de camadas.
 COPY src/ ./src/
 COPY frontend/ ./frontend/
 
 USER app
-EXPOSE 8080
+# 8080: aplicacao | 9100: metricas (somente rede interna)
+EXPOSE 8080 9100
 
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
     CMD wget -qO- "http://127.0.0.1:${PORT}/healthz" || exit 1

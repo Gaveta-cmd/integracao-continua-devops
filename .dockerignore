@@ -9,8 +9,14 @@ __pycache__
 tests
 docs
 k8s
+observabilidade
+scripts
 README.md
+docker-compose.yml
 requirements-dev.txt
+requirements-security.txt
 pytest.ini
 historico.json
+*.log
 .env
+.env.*

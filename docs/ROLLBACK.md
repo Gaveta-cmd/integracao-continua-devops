@@ -4,27 +4,37 @@
 
 As imagens sao publicadas no GitHub Container Registry
 (`ghcr.io/gaveta-cmd/integracao-continua-devops`) pelo workflow
-`.github/workflows/cd.yml` ao criar uma tag `vX.Y.Z`:
+`.github/workflows/cd.yml`: a cada merge na `main` (tags `main` e
+`sha-<commit>`) e ao criar uma tag `vX.Y.Z`:
 
 ```bash
-git tag v1.0.0
-git push origin v1.0.0
+git tag v1.1.0
+git push origin v1.1.0
 ```
 
-Cada publicacao gera as tags `1.0.0`, `1.0` e `sha-<commit>`, entao e possivel
+Cada release gera as tags `1.1.0`, `1.1`, `sha-<commit>` e `latest`, entao e possivel
 saber exatamente qual commit originou a imagem em execucao. Uma imagem
 publicada nao e alterada (artefato imutavel).
 
 ## Rollback (reverter para a versao estavel anterior)
 
-Cenario simulado: a versao `1.1.0` foi publicada com defeito e e preciso
-voltar para a `1.0.0`.
+Cenario simulado: a versao `1.2.0` foi publicada com defeito e e preciso
+voltar para a `1.1.0`. (A `1.0.0` e anterior as metricas: volta para ela
+funciona, mas o dashboard fica sem dados.)
 
 ### Pelo pipeline (recomendado, auditavel)
 
 1. GitHub > Actions > "Pipeline CD - GHCR e Deploy" > **Run workflow**.
-2. Informar `version = 1.0.0` e executar. O pipeline nao reconstroi nada:
-   baixa a imagem `1.0.0` do GHCR e reimplanta no ambiente de homologacao.
+2. Informar `version = 1.1.0` e executar. O pipeline nao reconstroi nada:
+   baixa a imagem `1.1.0` do GHCR e reimplanta no ambiente de homologacao.
+
+### No ambiente local (Docker Compose, aparece no Grafana)
+
+```powershell
+.\scripts\deploy-local.ps1 -Tag 1.1.0
+```
+
+O painel "Versoes implantadas ao longo do tempo" registra a volta.
 
 ### No cluster (rapido)
 

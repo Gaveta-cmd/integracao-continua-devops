@@ -1,0 +1,30 @@
+// Le o log em JSON da aplicacao e envia para o Loki.
+local.file_match "calculadora" {
+  path_targets = [{"__path__" = "/logs/app.log", "job" = "calculadora"}]
+}
+
+loki.source.file "calculadora" {
+  targets    = local.file_match.calculadora.targets
+  forward_to = [loki.process.json.receiver]
+}
+
+loki.process "json" {
+  stage.json {
+    expressions = {nivel = "nivel", ts = "ts"}
+  }
+  // Somente o nivel vira rotulo (poucos valores possiveis).
+  stage.labels {
+    values = {nivel = ""}
+  }
+  stage.timestamp {
+    source = "ts"
+    format = "RFC3339Nano"
+  }
+  forward_to = [loki.write.local.receiver]
+}
+
+loki.write "local" {
+  endpoint {
+    url = "http://loki:3100/loki/api/v1/push"
+  }
+}

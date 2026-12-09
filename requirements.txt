@@ -1,0 +1,2 @@
+# Dependencias de execucao (entram na imagem)
+prometheus-client==0.26.0

@@ -12,17 +12,30 @@ spec:
       labels:
         app: calculadora
     spec:
+      automountServiceAccountToken: false # o app nao usa a API do cluster
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
+        runAsGroup: 10001
         fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: calculadora
           # A tag e trocada pelo pipeline de CD (kubectl set image).
           image: ghcr.io/gaveta-cmd/integracao-continua-devops:1.0.0
           imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true # so /data (volume) e gravavel
+            capabilities:
+              drop: ["ALL"]
           ports:
-            - containerPort: 8080
+            - name: http
+              containerPort: 8080
+            # Metricas Prometheus: porta fora do Service (so rede do cluster)
+            - name: metricas
+              containerPort: 9100
           env:
             - name: PORT
               valueFrom:

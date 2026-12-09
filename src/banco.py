@@ -2,6 +2,8 @@ import json
 import os
 
 ARQUIVO_BANCO = "historico.json"
+# Sem limite, o arquivo cresce para sempre e cada gravacao fica mais lenta.
+MAXIMO_REGISTROS = 1000
 
 
 def carregar_historico(caminho=ARQUIVO_BANCO):
@@ -28,6 +30,7 @@ def salvar_operacao(operacao, a, b, resultado, caminho=ARQUIVO_BANCO):
         "resultado": resultado
     }
     historico.append(registro)
+    del historico[:-MAXIMO_REGISTROS]
     salvar_historico(historico, caminho)
     return registro
 

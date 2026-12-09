@@ -3,10 +3,12 @@
 Projeto da disciplina Integração DevOps — CEUB 2026/2
 Prof. Danilo Silva
 
-Calculadora com interface web, API HTTP e histórico de operações, usada como
-aplicação-alvo de um pipeline completo: integração contínua (CI), empacotamento
-em contêiner, infraestrutura como código (Kubernetes e Docker Compose) e
-entrega contínua (CD) com publicação no GitHub Container Registry (GHCR).
+Calculadora com interface web e API HTTP, usada como aplicação-alvo de um
+pipeline **DevSecOps** completo: testes, análise de segurança (SAST,
+dependências e contêiner), publicação no GitHub Container Registry (GHCR),
+deploy em Kubernetes e **observabilidade** com Prometheus, Loki e Grafana.
+
+![Dashboard no Grafana](docs/evidencias/dashboard-grafana.png)
 
 ## Equipe
 
@@ -16,9 +18,24 @@ entrega contínua (CD) com publicação no GitHub Container Registry (GHCR).
 
 ## Arquitetura
 
+### Aplicação e observabilidade (Docker Compose)
+
 ```mermaid
 flowchart LR
-    U["Navegador / cliente HTTP"] -->|"HTTP :8080"| S["Service (NodePort 30080)"]
+    U["Navegador"] -->|":8080"| A["app (Python)"]
+    A --> H[("volume: historico.json")]
+    A -->|"logs em JSON"| LV[("volume de logs")]
+    LV --> AL["Alloy"] --> LK["Loki"]
+    PR["Prometheus"] -->|"coleta :9100 a cada 5s"| A
+    GR["Grafana :3000"] --> PR
+    GR --> LK
+```
+
+### Kubernetes
+
+```mermaid
+flowchart LR
+    U["Cliente HTTP"] --> S["Service (NodePort 30080)"]
     S --> P1["Pod 1"]
     S --> P2["Pod 2"]
     S --> P3["Pod 3"]
@@ -29,12 +46,12 @@ flowchart LR
     SE["Secret (ADMIN_TOKEN)"] -.-> P1
 ```
 
-- **Aplicação** (`src/app.py`): servidor HTTP com a biblioteca padrão do Python.
-  Serve o `frontend/index.html` e uma API JSON. Reaproveita
-  `src/calculadora.py` (operações) e `src/banco.py` (histórico em JSON).
-- **Persistência:** o histórico fica num arquivo JSON dentro de um volume
-  (PVC no Kubernetes, volume nomeado no Compose). Os Pods dividem o mesmo
-  arquivo e usam trava de arquivo para não perder gravações.
+- **Aplicação** (`src/app.py`): servidor HTTP com a biblioteca padrão do Python
+  e `prometheus-client`. A tela chama a API, então cada conta feita nela vira
+  métrica, log e registro no histórico. Reaproveita `src/calculadora.py`
+  (operações) e `src/banco.py` (histórico em JSON, até 1000 registros).
+- **Persistência:** arquivo JSON num volume. Os Pods dividem o mesmo arquivo e
+  usam trava de arquivo para não perder gravações.
 - **Configuração:** `PORT` e `HISTORICO_PATH` vêm de um ConfigMap; o
   `ADMIN_TOKEN` vem de um Secret criado fora do Git.
 - **Réplicas:** o Deployment sobe 3 Pods atrás de um Service, com probes de
@@ -44,179 +61,235 @@ flowchart LR
 
 | Método e rota | Descrição |
 |---|---|
-| `GET /` | Página da calculadora (mostra o Pod que atendeu) |
-| `GET /healthz` | Responde `ok` (probes do Kubernetes) |
-| `GET /api/info` | Nome do Pod que atendeu |
+| `GET /` | Página da calculadora (mostra o Pod e a versão) |
+| `GET /healthz` | Responde `ok` (probes) |
+| `GET /api/info` | Pod que atendeu e versão em execução |
 | `GET /api/historico` | Lista o histórico |
-| `POST /api/calcular` | Corpo `{"operacao","a","b"}`; calcula e grava. Divisão por zero e operação inválida retornam `400` |
+| `POST /api/calcular` | Corpo `{"operacao","a","b"}`; calcula e grava. Entrada inválida e divisão por zero retornam `400` |
 | `DELETE /api/historico` | Limpa o histórico. Exige `Authorization: Bearer <ADMIN_TOKEN>`; sem ele, `401` |
+| `GET :9100/metrics` | Métricas Prometheus, em porta separada e não publicada |
 
 Operações aceitas: `soma`, `subtracao`, `multiplicacao`, `divisao` (também
 `somar`, `subtrair`, `multiplicar`, `dividir` e os símbolos `+ - * /`).
 
-## Pipeline
+## Pipeline DevSecOps
 
 ```mermaid
 flowchart LR
-    A["Pull Request ou push na main"] --> CI["CI: flake8 + pytest"]
-    T["Tag vX.Y.Z"] --> TE["Testes"] --> B["Build e push no GHCR<br/>tags X.Y.Z, X.Y, sha-... e latest"] --> D["Deploy de homologação<br/>cluster kind + kubectl apply + teste de fumaça"]
-    R["Execução manual<br/>version = X.Y.Z"] -.->|"rollback"| D
+    C["Commit / Pull Request"] --> T["Lint e testes"]
+    C --> S["SAST<br/>Bandit + Trivy"]
+    C --> D["Dependências<br/>pip-audit + Trivy"]
+    C --> I["Build e varredura<br/>da imagem (Trivy)"]
+    T --> G{"build-and-test<br/>(barreira)"}
+    S --> G
+    D --> G
+    I --> G
+    G -->|"merge na main<br/>ou tag vX.Y.Z"| P["Publica no GHCR"]
+    P --> H["Deploy de homologação<br/>Kubernetes (kind) + teste de fumaça"]
+    P --> L["Ambiente local<br/>deploy-local.ps1 -Observar"]
+    L --> O["Dashboard no Grafana"]
+    R["Execução manual<br/>version = X.Y.Z"] -.->|"rollback"| H
 ```
 
-- **CI** (`.github/workflows/ci.yml`): a cada Pull Request e push na `main`
-  roda o linter (flake8) e os testes (pytest). A `main` é protegida: exige
-  Pull Request, 1 aprovação e o check `build-and-test`.
-- **CD** (`.github/workflows/cd.yml`): ao criar uma tag `vX.Y.Z`, roda os
-  testes, constrói a imagem e a publica no GHCR com as tags `X.Y.Z`, `X.Y`,
-  `sha-<commit>` e `latest` (esta última é gerada automaticamente). Em seguida faz o deploy num cluster Kubernetes efêmero
-  (kind), aplica os manifestos de `k8s/` e executa um teste de fumaça.
-- **Versionamento semântico:** cada release é uma tag Git e uma imagem
-  imutável; a tag `sha-...` liga a imagem ao commit exato que a gerou.
+| Etapa | Ferramenta | Quando bloqueia |
+|---|---|---|
+| Lint e testes | flake8, pytest | qualquer erro |
+| SAST do código | Bandit | qualquer achado |
+| Segredos e configuração (Dockerfile, Kubernetes) | Trivy | alto ou crítico |
+| Vulnerabilidades em dependências | pip-audit, Trivy | CVE conhecida |
+| Vulnerabilidades no contêiner | Trivy (imagem) | alto ou crítico com correção disponível |
+
+- **CI** (`.github/workflows/ci.yml`): roda em todo Pull Request. O check
+  `build-and-test` é a barreira exigida pela `main` e só fica verde se todas as
+  etapas passarem. O relatório do Bandit também vai para a aba **Security**.
+- **CD** (`.github/workflows/cd.yml`): a cada merge na `main` ou tag `vX.Y.Z`,
+  chama o CI, publica a imagem no GHCR (`main` e `sha-<commit>`; nas tags,
+  `X.Y.Z`, `X.Y` e `latest`) e faz o deploy num cluster Kubernetes efêmero.
 - **Rollback:** Actions > "Pipeline CD - GHCR e Deploy" > Run workflow,
-  informando a versão estável (por exemplo `1.0.0`). O pipeline não
-  reconstrói nada: baixa a imagem daquela versão e reimplanta. Também é
-  possível reverter direto no cluster. Passo a passo em
+  informando a versão estável. Nada é reconstruído. Passo a passo em
   [docs/ROLLBACK.md](docs/ROLLBACK.md).
 
-### Segredos
+### Decisões de segurança
 
-Nenhuma senha ou token fica no código.
+- **Sem senhas no código:** o GHCR usa o `GITHUB_TOKEN` do workflow; o
+  `ADMIN_TOKEN` vem do GitHub Secrets; localmente, de um `.env` ignorado pelo
+  Git. O Trivy procura segredos a cada execução.
+- **Cadeia de suprimentos:** actions fixadas pelo commit e Trivy fixado pelo
+  digest. As tags do Trivy foram sequestradas em março de 2026
+  (GHSA-69fq-xp46-6x23); um commit ou digest não pode ser trocado.
+- **Contêiner:** usuário sem root, disco somente leitura, sem capacidades do
+  Linux, `seccomp` padrão, sem token da API do cluster e sem `pip` na imagem.
+- **Aplicação:** limite de tamanho e de valor das entradas, cabeçalhos de
+  segurança (CSP, `nosniff`, `X-Frame-Options`), tela sem `innerHTML` com dados
+  e erros internos sem detalhes na resposta.
 
-- **GHCR:** o login usa o `GITHUB_TOKEN` do próprio workflow, com a permissão
-  `packages: write` declarada no job de publicação.
-- **`ADMIN_TOKEN`:** cadastrado em Settings > Secrets and variables > Actions.
-  O pipeline o injeta no cluster com `kubectl create secret`. O arquivo
-  `k8s/exemplos/secret.example.yml` é só um modelo sem valor real.
-- Localmente, o valor é passado por variável de ambiente ou por um `.env`
-  (ignorado pelo Git).
+## Observabilidade
+
+O Prometheus coleta as métricas; o Alloy lê os logs da aplicação e envia ao
+Loki; o Grafana já sobe com as duas fontes e o dashboard provisionados.
+
+| Métrica | O que mostra |
+|---|---|
+| `calculadora_http_requisicoes_total{metodo,rota,status}` | tráfego e erros |
+| `calculadora_http_duracao_segundos` (histograma) | latência p50, p95 e p99 |
+| `calculadora_operacoes_total{operacao,resultado}` | uso por operação |
+| `calculadora_build_info{versao}` | versão no ar e momento de cada deploy |
+| `process_cpu_seconds_total`, `process_resident_memory_bytes`, `process_open_fds` | consumo de recursos |
+
+Cada requisição também gera uma linha de log em JSON:
+
+```json
+{"ts": "...", "nivel": "WARNING", "mensagem": "requisicao", "pod": "...", "versao": "1.1.0", "metodo": "POST", "rota": "/api/calcular", "status": 400, "duracao_ms": 0.23}
+```
+
+Os painéis: aplicação no ar, versão, tráfego, taxa de erros, latência, erros
+por status, operações, CPU, memória, conexões, linha do tempo de versões e
+logs (todos e somente avisos e erros).
 
 ## Como executar
 
-### Local (sem contêiner)
+### Ambiente completo (aplicação + Grafana)
+
+Requer Docker Desktop.
+
+```powershell
+copy .env.example .env
+```
+
+Edite o `.env` e troque os valores. Depois:
+
+```bash
+docker compose up --build -d
+```
+
+| Serviço | Endereço |
+|---|---|
+| Calculadora | http://localhost:8080 |
+| Grafana | http://localhost:3000 (usuário `admin`, senha em `GRAFANA_PASSWORD`) |
+| Prometheus | http://localhost:9090 |
+
+Para encher o dashboard com tráfego (inclusive erros):
+
+```bash
+python scripts/gerar_trafego.py --segundos 120
+```
+
+Parar: `docker compose down` (os dados ficam; `down -v` apaga tudo).
+
+### Rodar a versão publicada pelo pipeline
+
+```powershell
+.\scripts\deploy-local.ps1 -Observar
+```
+
+Baixa do GHCR a imagem da `main` e, enquanto estiver aberto, põe no ar cada
+nova publicação. `-Tag 1.1.0` fixa (ou volta para) uma versão.
+
+### Sem contêiner, testes e linter
 
 ```bash
 pip install -r requirements-dev.txt
 python -m src.app
 ```
 
-Abra `http://localhost:8080`. Variáveis opcionais: `PORT`, `HISTORICO_PATH` e
-`ADMIN_TOKEN` (necessário para limpar o histórico).
-
-### Testes e linter
-
 ```bash
 pytest tests/ -v
-flake8 src/ tests/
+flake8 src/ tests/ scripts/
 ```
 
-### Docker
+Segurança, localmente:
 
 ```bash
-docker build -t calculadora:1.0.0 .
-docker run --rm -p 8080:8080 -e ADMIN_TOKEN=troque-isto \
-  -v calculadora_dados:/data calculadora:1.0.0
+pip install -r requirements-security.txt
+bandit -r src scripts
+pip-audit -r requirements.txt -r requirements-dev.txt
 ```
-
-### Docker Compose
-
-O `ADMIN_TOKEN` é obrigatório e vem de um arquivo `.env` local (ignorado
-pelo Git):
-
-```bash
-echo "ADMIN_TOKEN=troque-isto" > .env
-docker compose up --build -d
-docker compose ps
-docker compose down
-```
-
-O volume do histórico sobrevive ao `down` (use `down -v` para apagá-lo). Para usar a imagem publicada no
-GHCR, veja os comentários no topo do `docker-compose.yml`.
 
 ### Kubernetes (Docker Desktop com Kubernetes ligado)
 
 ```bash
-docker build -t calculadora:1.0.0 .
+docker build -t calculadora:local .
 kubectl create secret generic app-secret --from-literal=ADMIN_TOKEN='troque-isto'
 kubectl apply -f k8s/
-kubectl set image deployment/calculadora-deployment calculadora=calculadora:1.0.0
+kubectl set image deployment/calculadora-deployment calculadora=calculadora:local
 kubectl get pods -w
 kubectl port-forward service/calculadora-service 8080:8080
 ```
 
 Limpeza: `kubectl delete -f k8s/` e `kubectl delete secret app-secret`.
-O passo a passo de autocura, escala e balanceamento está em
-[docs/A2-tarefas.md](docs/A2-tarefas.md).
+Autocura, escala e balanceamento: [docs/A2-tarefas.md](docs/A2-tarefas.md).
+
+## Demonstração ao vivo
+
+Roteiro com preparação, passos, tempos, falas por pessoa e plano B:
+[docs/DEMO.md](docs/DEMO.md).
 
 ## Evidências
 
-A execução real dos cenários (subida, autocura, balanceamento, escala,
-persistência e rollback) está registrada em
-[docs/evidencias/evidencias-a2.md](docs/evidencias/evidencias-a2.md), com a
-saída dos comandos.
-
-Execuções do pipeline de CD (aba Actions):
-
-- Tag `v1.0.0`: testes e publicação da imagem no GHCR com sucesso.
-- Execução manual com `version = 1.0.0`: deploy de homologação com sucesso
-  (baixa a imagem do GHCR, aplica os manifestos e passa no teste de fumaça).
+- [Fase 3 (segurança e observabilidade)](docs/evidencias/evidencias-a3.md):
+  saída das varreduras, métricas, logs e o dashboard.
+- [Fase 2 (Kubernetes e CD)](docs/evidencias/evidencias-a2.md): subida,
+  autocura, balanceamento, escala, persistência e rollback.
 
 ## Análise de riscos
 
 | Risco | Mitigação | Limite atual |
 |---|---|---|
-| Segredo vazar no código ou no histórico do Git | `ADMIN_TOKEN` só no GitHub Secrets e em Secret do cluster; `GITHUB_TOKEN` temporário para o GHCR | Quem tem permissão de escrita no repositório pode usar o secret em workflows |
-| Perda de gravações com várias réplicas no mesmo arquivo | Trava de arquivo (`flock`) em `src/app.py` | O PVC é `ReadWriteOnce`: serve para 1 nó. Em cluster com vários nós, trocar o arquivo por um banco (por exemplo PostgreSQL) |
-| Release com defeito | Imagens imutáveis e versionadas; rollback por pipeline ou `kubectl rollout undo`; o RollingUpdate mantém pods antigos no ar durante a falha | O deploy de homologação é simulado (cluster efêmero) |
-| Dependência de ações de terceiros nos workflows | Versões fixadas por release principal | Sem fixação por hash |
-| Vulnerabilidades em código, dependências e imagem | Imagem alpine enxuta, usuário sem root | SAST e varredura de contêiner ainda não estão no pipeline (próxima fase) |
+| Segredo vazar no código ou no Git | GitHub Secrets, `.env` ignorado, varredura de segredos | Quem escreve no repositório pode usar o secret em workflows |
+| Falha de segurança no código | SAST com Bandit bloqueando o merge | O Bandit cobre Python; o JavaScript da tela não tem SAST |
+| Dependência ou imagem vulnerável | pip-audit e Trivy bloqueando | Só vulnerabilidades já publicadas; sem correção disponível, apenas relata |
+| Ferramenta ou action adulterada | Fixação por commit e digest | A imagem base segue a tag `3.11-alpine`, de propósito, para receber correções |
+| Release com defeito | Imagens versionadas, rollback, RollingUpdate | Homologação é um ambiente efêmero e simulado |
+| Exposição de métricas e painéis | Porta de métricas separada; serviços só em `127.0.0.1` | Prometheus e Loki não têm autenticação dentro da rede |
+| Abuso da API | Limites de entrada, rotas agrupadas nas métricas, histórico limitado, tempo máximo de conexão | Não há limite de requisições por cliente |
+| Perda de gravações com várias réplicas | Trava de arquivo (`flock`) | O volume é `ReadWriteOnce` (1 nó). Com vários nós, trocar o arquivo por um banco |
 
-## Post-mortem: falha no primeiro deploy de homologação
+## Post-mortem e achados
 
-**O que aconteceu.** Ao criar a tag `v1.0.0`, os jobs de testes e de
-publicação passaram, mas o deploy de homologação falhou no passo "Login no
-GHCR e baixar a imagem da versão".
+### Falha no primeiro deploy de homologação (v1.0.0)
 
-**Causa.** A imagem foi baixada normalmente. O erro veio do comando
-`kind load docker-image`, que procurava um cluster chamado `kind`
-(`no nodes found for cluster "kind"`), enquanto a ação `helm/kind-action` cria
-o cluster com outro nome por padrão.
+- **O que aconteceu:** testes e publicação passaram, mas o deploy falhou.
+- **Causa:** `kind load docker-image` procurava um cluster chamado `kind`, e a
+  action cria o cluster com outro nome (`no nodes found for cluster "kind"`).
+- **Correção:** `cluster_name: homologacao` e `--name homologacao` (PR #10).
+- **Verificação:** execução manual com `version = 1.0.0` concluída com sucesso.
+- **Aprendizado:** o CD só rodava em tag, então o defeito apareceu só na
+  release. Agora o pipeline completo roda em todo merge na `main`.
 
-**Correção.** O cluster passou a ser criado com `cluster_name: homologacao` e
-o `kind load` usa `--name homologacao` (Pull Request #10).
+### O que a fase de segurança encontrou
 
-**Verificação.** A execução manual do workflow com `version = 1.0.0` concluiu
-com sucesso, incluindo o teste de fumaça.
-
-**Aprendizado.** O pipeline de CD só roda em tag, então um defeito nele só
-aparece na primeira release. Antes de uma release importante, vale executar o
-workflow manualmente numa versão já publicada para validar o deploy.
+| Achado | Como apareceu | Correção |
+|---|---|---|
+| `pytest 7.4.3` com vulnerabilidade conhecida (PYSEC-2026-1845) | pip-audit | `pytest 9.2.0` |
+| O contêiner no Kubernetes podia gravar no próprio disco (KSV-0014, alto) | Trivy | `readOnlyRootFilesystem` e demais restrições |
+| A aplicação ignorava o pedido de parada e era morta à força (código 137) | teste de `docker stop` | tratamento de `SIGTERM` (código 0) |
+| O histórico crescia sem limite | revisão do código | máximo de 1000 registros |
 
 ## Estrutura do projeto
 
 ```
 .
 ├── .github/workflows/
-│   ├── ci.yml                 # CI: linter e testes
-│   └── cd.yml                 # CD: GHCR e deploy de homologação
+│   ├── ci.yml                  # testes, SAST, dependências e contêiner
+│   └── cd.yml                  # GHCR e deploy de homologação
 ├── docs/
-│   ├── A2-tarefas.md          # Divisão de tarefas e roteiro local
-│   ├── ROLLBACK.md            # Versionamento e rollback
-│   └── evidencias/            # Log dos cenários executados
-├── frontend/index.html        # Interface web
-├── k8s/                       # Manifestos Kubernetes
-│   ├── configmap.yml
-│   ├── pvc.yml
-│   ├── deployment.yml         # Deployment (3 réplicas) e Service
-│   └── exemplos/secret.example.yml
+│   ├── DEMO.md                 # roteiro da apresentação
+│   ├── ROLLBACK.md             # versionamento e rollback
+│   ├── A2-tarefas.md           # divisão de tarefas e roteiro Kubernetes
+│   └── evidencias/
+├── frontend/index.html         # interface web
+├── k8s/                        # manifestos Kubernetes
+├── observabilidade/            # Prometheus, Loki, Alloy e Grafana
+├── scripts/
+│   ├── deploy-local.ps1        # implanta a imagem publicada pelo CD
+│   └── gerar_trafego.py        # tráfego para o dashboard
 ├── src/
-│   ├── app.py                 # Servidor HTTP
-│   ├── banco.py               # Histórico em JSON
-│   └── calculadora.py         # Operações
-├── tests/                     # Testes automatizados (pytest)
-├── .dockerignore
-├── .flake8
+│   ├── app.py                  # servidor HTTP
+│   ├── telemetria.py           # métricas e logs
+│   ├── banco.py                # histórico em JSON
+│   └── calculadora.py          # operações
+├── tests/                      # testes automatizados
+├── docker-compose.yml          # aplicação + observabilidade
 ├── Dockerfile
-├── docker-compose.yml
-├── pytest.ini
-└── requirements-dev.txt
+└── requirements*.txt
 ```

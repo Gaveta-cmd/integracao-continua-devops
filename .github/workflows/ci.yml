@@ -1,29 +1,129 @@
-name: Pipeline CI - Linter e Testes
+name: Pipeline CI - Testes e Seguranca
 
+# Roda em cada Pull Request e e chamado pelo CD (push na main e tags), para a
+# mesma barreira valer antes de publicar a imagem.
 on:
-  push:
-    branches: [ main ]
   pull_request:
-    branches: [ main ]
+    branches: [main]
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  # Imagem do Trivy fixada por digest: as tags dele ja foram sequestradas em
+  # marco de 2026 (GHSA-69fq-xp46-6x23), e um digest nao pode ser trocado.
+  TRIVY: aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
 
 jobs:
-  build-and-test:
+  testes:
+    name: Lint e testes
     runs-on: ubuntu-latest
-
     steps:
-      - name: Checkout do código
-        uses: actions/checkout@v4
-
-      - name: Configurar Python 3.11
-        uses: actions/setup-python@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.11'
-
-      - name: Instalar dependências
-        run: pip install -r requirements-dev.txt
-
-      - name: Executar Linter (flake8)
-        run: flake8 src/ tests/
-
-      - name: Executar Testes (pytest)
+      - run: pip install -r requirements-dev.txt
+      - name: Lint (flake8)
+        run: flake8 src/ tests/ scripts/
+      - name: Testes (pytest)
         run: pytest tests/ -v
+
+  sast:
+    name: SAST (Bandit e Trivy)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write # envia o relatorio para a aba Security
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+      - run: pip install -r requirements-security.txt
+
+      - name: Bandit - analise estatica do codigo Python
+        run: bandit -r src scripts
+
+      - name: Trivy - segredos no codigo e falhas de configuracao (IaC)
+        run: >
+          docker run --rm -v "$PWD:/src:ro" -v trivy-cache:/root/.cache/ "$TRIVY"
+          fs --scanners secret,misconfig --severity HIGH,CRITICAL
+          --exit-code 1 --no-progress /src
+
+      - name: Gerar relatorio SARIF
+        if: always()
+        run: bandit -r src scripts -f sarif -o bandit.sarif --exit-zero
+
+      - name: Publicar o relatorio na aba Security
+        if: always()
+        continue-on-error: true # PR de fork nao tem permissao de escrita
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: bandit.sarif
+          category: bandit
+
+  dependencias:
+    name: Vulnerabilidades em dependencias
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+      - run: pip install -r requirements-security.txt
+
+      - name: pip-audit (base de avisos do PyPI)
+        run: >
+          pip-audit -r requirements.txt -r requirements-dev.txt
+          -r requirements-security.txt
+
+      - name: Trivy - dependencias
+        run: >
+          docker run --rm -v "$PWD:/src:ro" -v trivy-cache:/root/.cache/ "$TRIVY"
+          fs --scanners vuln --severity HIGH,CRITICAL --exit-code 1
+          --no-progress /src
+
+  imagem:
+    name: Build e varredura do container
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Build da imagem
+        run: docker build --build-arg APP_VERSION=ci -t calculadora:ci .
+
+      - name: Trivy - vulnerabilidades no container
+        # Bloqueia o que tem correcao disponivel; o resto so e relatado.
+        run: >
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock
+          -v trivy-cache:/root/.cache/ "$TRIVY"
+          image --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1
+          --no-progress calculadora:ci
+
+      - name: A imagem responde
+        run: |
+          docker run -d --name teste --read-only -p 8080:8080 calculadora:ci
+          for _ in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:8080/healthz; then exit 0; fi
+            sleep 1
+          done
+          docker logs teste
+          exit 1
+
+  # Barreira unica exigida pela protecao da main (o nome nao pode mudar):
+  # so fica verde se TODOS os jobs acima passarem.
+  build-and-test:
+    needs: [testes, sast, dependencias, imagem]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Conferir o resultado de todas as etapas
+        env:
+          RESULTADOS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "Resultados: $RESULTADOS"
+          for resultado in $RESULTADOS; do
+            [ "$resultado" = "success" ] || exit 1
+          done

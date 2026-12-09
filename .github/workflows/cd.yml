@@ -1,79 +1,93 @@
 name: Pipeline CD - GHCR e Deploy
 
-# Dispara ao criar uma tag de versao semantica (ex: v1.0.0).
-# Tambem pode ser executado manualmente informando uma versao ja publicada:
-# isso e o ROLLBACK (reimplanta a versao estavel anterior). Ver docs/ROLLBACK.md.
+# Commit na main ou tag vX.Y.Z:  testes e SAST -> build -> GHCR -> deploy.
+# Execucao manual informando uma versao ja publicada = ROLLBACK (reimplanta
+# a versao estavel anterior). Ver docs/ROLLBACK.md.
 on:
   push:
-    tags:
-      - 'v*.*.*'
+    branches: [main]
+    tags: ['v*.*.*']
   workflow_dispatch:
     inputs:
       version:
-        description: 'Versao ja publicada para implantar (ex: 1.0.0, sem o v)'
+        description: 'Versao ja publicada para implantar (ex: 1.1.0, sem o v)'
         required: true
 
 permissions:
   contents: read
 
+# Dois deploys da mesma referencia nao rodam ao mesmo tempo.
+concurrency:
+  group: cd-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
-  testes:
-    # So publica imagem se o codigo passar no linter e nos testes.
+  ci:
+    # A mesma barreira do Pull Request (testes, SAST, dependencias, container).
     if: github.event_name == 'push'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-      - run: pip install -r requirements-dev.txt
-      - run: flake8 src/ tests/
-      - run: pytest tests/ -v
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+      security-events: write
 
   publish:
-    needs: testes
+    name: Build e publicacao no GHCR
+    needs: ci
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write # permite publicar no GHCR com o GITHUB_TOKEN
     outputs:
-      version: ${{ steps.meta.outputs.version }}
+      version: ${{ steps.versao.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Tag vX.Y.Z publica X.Y.Z; commit na main publica sha-<commit>.
+      - name: Definir a versao desta imagem
+        id: versao
+        run: |
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=sha-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Login no GHCR (GITHUB_TOKEN, sem senha guardada)
-        uses: docker/login-action@v3
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Gerar tags (semver + sha do commit)
+      - name: Gerar tags (semver, branch e sha do commit)
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ghcr.io/${{ github.repository }}
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
+            type=ref,event=branch
             type=sha
 
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Build e push da imagem
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           push: true
+          build-args: APP_VERSION=${{ steps.versao.outputs.version }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
 
   deploy-homologacao:
+    name: Deploy de homologacao (Kubernetes)
     # Roda apos publicar, ou direto no rollback manual (publish ignorado).
-    needs: [testes, publish]
+    needs: [ci, publish]
     if: >-
       ${{ !cancelled()
-      && needs.testes.result != 'failure'
+      && needs.ci.result != 'failure'
       && needs.publish.result != 'failure' }}
     runs-on: ubuntu-latest
     permissions:
@@ -83,12 +97,16 @@ jobs:
       VERSION: ${{ needs.publish.outputs.version || inputs.version }}
       ADMIN_TOKEN: ${{ secrets.ADMIN_TOKEN }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Validar versao e segredo
         run: |
           if [ -z "$VERSION" ]; then
             echo "::error::Versao vazia. Use uma tag vX.Y.Z ou informe a versao no rollback."
+            exit 1
+          fi
+          if ! echo "$VERSION" | grep -qE '^[A-Za-z0-9._-]+$'; then
+            echo "::error::Versao invalida."
             exit 1
           fi
           if [ -z "$ADMIN_TOKEN" ]; then
@@ -97,15 +115,18 @@ jobs:
           fi
 
       - name: Subir cluster de homologacao (kind, efemero)
-        uses: helm/kind-action@v1
+        uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
         with:
           cluster_name: homologacao
 
       - name: Login no GHCR e baixar a imagem da versao
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          USUARIO: ${{ github.actor }}
         run: |
           IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}:${VERSION}"
           echo "IMAGE=${IMAGE}" >> "$GITHUB_ENV"
-          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          echo "$TOKEN" | docker login ghcr.io -u "$USUARIO" --password-stdin
           docker pull "${IMAGE}"
           kind load docker-image "${IMAGE}" --name homologacao
 
@@ -120,11 +141,18 @@ jobs:
           kubectl set image deployment/calculadora-deployment calculadora="${IMAGE}"
           kubectl rollout status deployment/calculadora-deployment --timeout=180s
 
-      - name: Teste de fumaca (healthcheck)
+      - name: Teste de fumaca (saude, calculo e metricas)
         run: |
-          kubectl port-forward service/calculadora-service 8080:8080 &
+          kubectl port-forward service/calculadora-service 8080:8080 >/dev/null &
+          kubectl port-forward deployment/calculadora-deployment 9100:9100 >/dev/null &
           sleep 5
           curl -fsS http://127.0.0.1:8080/healthz
+          echo
+          curl -fsS -d '{"operacao":"soma","a":2,"b":3}' http://127.0.0.1:8080/api/calcular \
+            | tee /dev/stderr | grep -q '"resultado": 5'
+          # Versoes anteriores a 1.1.0 nao tem metricas: no rollback so avisa.
+          curl -fsS http://127.0.0.1:9100/metrics | grep '^calculadora_build_info' \
+            || echo "::warning::a versao ${VERSION} nao expoe metricas"
 
       - name: Diagnostico em caso de falha
         if: failure()
